@@ -7,10 +7,14 @@ def query_prometheus(query):
     """Execute a PromQL query and return the result."""
     response = requests.get(
         f"{PROMETHEUS_URL}/api/v1/query",
-        params={"query": query}
+        params={"query": query},
+        timeout=10
     )
     response.raise_for_status()
-    result = response.json()["data"]["result"]
+    payload = response.json()
+    if payload.get("status") != "success":
+        raise RuntimeError(f"Prometheus query failed: {payload}")
+    result = payload.get("data", {}).get("result", [])
     if not result:
         return None
     return float(result[0]["value"][1])
@@ -38,7 +42,7 @@ avg(
   }}
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_memory_utilization():
@@ -61,7 +65,7 @@ avg(
   }}
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_network_rx_bytes():
@@ -77,7 +81,7 @@ sum(
   )
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_network_tx_bytes():
@@ -93,7 +97,7 @@ sum(
   )
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_disk_read_bytes():
@@ -109,7 +113,7 @@ sum(
   )
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_disk_write_bytes():
@@ -125,7 +129,7 @@ sum(
   )
 )
 """
-    return query_prometheus(query) or 0
+    return query_prometheus(query)
 
 
 def get_pod_restart_count():
@@ -138,7 +142,8 @@ sum(
   }}
 )
 """
-    return int(query_prometheus(query) or 0)
+    result = query_prometheus(query)
+    return int(result) if result is not None else None
 
 
 def get_pod_count():
@@ -152,7 +157,8 @@ count(
   }}
 )
 """
-    return int(query_prometheus(query) or 0)
+    result = query_prometheus(query)
+    return int(result) if result is not None else None
 
 
 def get_gpu_utilization():

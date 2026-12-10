@@ -95,3 +95,29 @@ def increase_cpu_limit():
     print(
         f"🔥 CPU limit increased to {new_limit}m"
     )
+
+
+def restart_deployment():
+    """Restart the deployment by patching with a restart annotation."""
+    from datetime import datetime, timezone
+
+    restarted_at = datetime.now(timezone.utc).isoformat()
+    apps.patch_namespaced_deployment(
+        DEPLOYMENT_NAME,
+        NAMESPACE,
+        {
+            "spec": {
+                "template": {
+                    "metadata": {
+                        "annotations": {
+                            "kubectl.kubernetes.io/restartedAt": restarted_at
+                        }
+                    }
+                }
+            }
+        }
+    )
+
+    print(
+        "🔄 Deployment restarted (rollout triggered)"
+    )

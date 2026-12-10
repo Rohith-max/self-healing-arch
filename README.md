@@ -1,24 +1,27 @@
-# 🚀 AI CPU Healing Agent for Kubernetes
+# 🚀 AI Multi-Metric Healing Agent for Kubernetes
 
 ### Agentic AI + Prometheus + Grafana + Groq + Kubernetes Python Client
 
 > Part of the **Agentic AI for DevOps Series**
 
-This project demonstrates an AI-powered Kubernetes controller that continuously monitors CPU utilization using Prometheus, consults an LLM using the OpenAI SDK, and automatically decides whether to increase CPU limits or scale the deployment.
+This project demonstrates an AI-powered Kubernetes controller that continuously monitors **multiple metrics** (CPU, Memory, Network, Disk, GPU, Pod Restarts) using Prometheus, consults an LLM using the OpenAI SDK (via Groq), and automatically decides the best remediation action.
 
 ---
 
 # 🎯 Problem Statement
 
-Traditional Kubernetes autoscaling relies on static thresholds.
+Traditional Kubernetes autoscaling relies on static thresholds (usually just CPU).
 
 In real-world environments:
 
 * CPU usage changes dynamically
-* Resource requirements vary
+* Memory pressure can cause OOM kills
+* Network/Disk I/O bottlenecks affect performance
+* GPU saturation requires different scaling strategies
+* Pod restarts indicate instability
 * Fixed scaling rules are often insufficient
 
-This project demonstrates how an AI Agent can act as an SRE decision engine and determine the best remediation action.
+This project demonstrates how an AI Agent can act as an SRE decision engine and determine the best remediation action based on **comprehensive multi-metric analysis**.
 
 ---
 
@@ -26,13 +29,17 @@ This project demonstrates how an AI Agent can act as an SRE decision engine and 
 
 The AI Agent:
 
-✅ Reads CPU metrics from Prometheus
+✅ Reads **multi-dimensional metrics** from Prometheus (CPU, Memory, Network, Disk, GPU, Restarts)
 
-✅ Uses Groq through its OpenAI-compatible API
+✅ Uses Groq through its OpenAI-compatible API (Llama 3.3 70B / GPT-OSS-120B)
 
-✅ Uses LLM reasoning
+✅ Uses LLM reasoning with priority-based decision rules
 
-✅ Takes actions using Kubernetes Python Client
+✅ Takes actions using Kubernetes Python Client:
+   - **SCALE_DEPLOYMENT** - Add replicas for high load
+   - **INCREASE_CPU_LIMIT** - Increase resource limits for moderate pressure
+   - **RESTART_DEPLOYMENT** - Rolling restart for instability/I/O anomalies
+   - **DO_NOTHING** - Cluster healthy
 
 ---
 
@@ -42,40 +49,40 @@ The AI Agent:
 flowchart TD
 
     A[CPU Demo Application]
+    B[Prometheus Metrics]
+    C[AI Multi-Metric Healing Controller]
+    D[OpenAI SDK / Groq]
+    E[Kubernetes Python Client]
+    F[Grafana Dashboard]
 
-
-    B --> C[AI CPU Healing Controller]
-
-    C --> D[OpenAI SDK]
-
-
-    E --> C
-
-    C --> F[Kubernetes Python Client]
-
-
-    G --> A
-
-    B --> H[Grafana Dashboard]
+    A --> B
+    B --> C
+    C --> D
+    C --> E
+    E --> A
+    B --> F
+```
 
 ---
 
-# 🔄 Workflow
+# 🔄 Decision Workflow
 
 ```mermaid
-flowchart LR
+flowchart TD
 
---> B[CPU Utilization]
-
-B --> C[AI Controller]
-
-
-D --> E{Decision}
-
-E -->|CPU > 80%| F[Scale Deployment]
-E -->|CPU > 50%| G[Increase CPU Limit]
-
-E -->|CPU Healthy| H[Do Nothing]
+    A[Collect All Metrics] --> B{Priority 1: Restarts > 5?}
+    B -->|Yes| C[RESTART_DEPLOYMENT]
+    B -->|No| D{Priority 2: CPU>90% or Mem>90%?}
+    D -->|Yes| E[SCALE_DEPLOYMENT]
+    D -->|No| F{Priority 3: CPU>80% or Mem>80%?}
+    F -->|Yes| G[SCALE_DEPLOYMENT]
+    F -->|No| H{Priority 4: CPU 60-80% or Mem 60-80%?}
+    H -->|Yes| I[INCREASE_CPU_LIMIT]
+    H -->|No| J{Priority 5: GPU>80%?}
+    J -->|Yes| K[SCALE_DEPLOYMENT]
+    J -->|No| L{Priority 6: High Net/Disk I/O + Low CPU?}
+    L -->|Yes| M[RESTART_DEPLOYMENT]
+    L -->|No| N[DO_NOTHING]
 ```
 
 ---
@@ -85,14 +92,15 @@ E -->|CPU Healthy| H[Do Nothing]
 | Component                | Purpose                 |
 | ------------------------ | ----------------------- |
 | Kubernetes               | Container orchestration |
-| Python                   | Controller logic        |
+| Python 3.11+             | Controller logic        |
 | Prometheus               | Metrics collection      |
 | Grafana                  | Visualization           |
 | Groq                    | LLM inference API       |
 | OpenAI SDK              | Groq API client         |
-| Llama 3.3 70B           | AI reasoning engine     |
+| Llama 3.3 70B / GPT-OSS | AI reasoning engine     |
 | Kubernetes Python Client | Cluster automation      |
-
+| Minikube                 | Local Kubernetes        |
+| Helm                     | Package management      |
 
 ---
 
@@ -101,92 +109,157 @@ E -->|CPU Healthy| H[Do Nothing]
 ```bash
 ai-cpu-healing-agent/
 │
-├── agent.py
-├── config.py
-├── llm_client.py
-├── prometheus_client.py
-├── k8s_controller.py
+├── agent.py                    # Main controller loop
+├── config.py                   # Configuration (Prometheus, Groq, K8s)
+├── llm_client.py               # Groq/OpenAI API client
+├── prometheus_client.py        # Multi-metric Prometheus queries
+├── k8s_controller.py           # K8s actions (scale, limit, restart)
+├── startup.ps1                 # Windows startup automation
+├── startup.sh                  # Linux/Mac startup automation
+├── grafana-dashboard.json      # Pre-built Grafana dashboard
+├── requirements.txt            # Python dependencies
 │
 ├── prompts/
-│   └── cpu_healing_prompt.txt
+│   └── cpu_healing_prompt.txt  # AI decision prompt with rules
 │
 ├── k8s/
-│   ├── cpu-demo-app.yaml
-│   ├── service.yaml
-│   ├── servicemonitor.yaml
-│   
+│   ├── cpu-demo-app.yaml       # CPU demo deployment
+│   ├── service.yaml            # Service for metrics scraping
+│   └── servicemonitor.yaml     # Prometheus ServiceMonitor
 │
-├── requirements.txt
+├── .env                        # Groq API key (create this)
 │
-└── README.md
+└── README.md                   # This file
 ```
 
 ---
 
-# 🚀 Prerequisites
+# 🚀 Quick Start (Automated)
 
-Install:
+## Windows (PowerShell)
 
-* Docker
-* Kubernetes (Minikube)
-* kubectl
-* Helm
-* Python 3.11+
-* Groq API key
+```powershell
+# Full automated startup
+.\startup.ps1
+
+# With options
+.\startup.ps1 -SkipMinikubeStart -NoPortForward
+.\startup.ps1 -MinikubeMemory 8192 -MinikubeCpus 4
+```
+
+## Linux/Mac (Bash)
+
+```bash
+# Make executable
+chmod +x startup.sh
+
+# Full automated startup
+./startup.sh
+
+# With options
+./startup.sh --skip-minikube --no-port-forward
+./startup.sh --memory=8192 --cpus=4
+```
+
+### Startup Script Options
+
+| Option | Description |
+|--------|-------------|
+| `--skip-minikube` / `-SkipMinikubeStart` | Skip minikube start (if already running) |
+| `--skip-helm` / `-SkipHelmInstall` | Skip Prometheus/Grafana Helm install |
+| `--skip-app` / `-SkipAppDeploy` | Skip CPU demo app deployment |
+| `--no-port-forward` / `-NoPortForward` | Stop temporary forwards after metrics verification and dashboard import |
+| `--no-agent` / `-NoAgent` | Skip starting the Python agent |
+| `--memory=N` / `-MinikubeMemory` | Minikube memory in MB (default: 4096) |
+| `--cpus=N` / `-MinikubeCpus` | Minikube CPUs (default: 2) |
+
+The scripts create the Python virtual environment and install dependencies when starting the agent. They verify the demo CPU metric and import `grafana-dashboard.json` automatically. Set `GROQ_API_KEY` in `.env` or the environment before starting the agent; this is not needed with `--no-agent` / `-NoAgent`. When port forwarding is enabled, Prometheus and Grafana remain available at ports 9090 and 3000 until the script or agent is stopped. With `--no-agent`, the Bash script stays active so those forwards remain available; press Ctrl+C to stop them.
 
 ---
 
-# 🚀 Step 1 - Install kubectl
+# 🚀 Manual Step-by-Step Setup
 
-Ubuntu:
+If you prefer manual setup or need to customize:
 
+## Prerequisites
+
+Install:
+- Docker Desktop / Docker Engine
+- Minikube
+- kubectl
+- Helm
+- Python 3.11+
+- Groq API key (required only when starting the agent)
+
+---
+
+## 🚀 Step 1 - Install kubectl
+
+**Ubuntu/Linux:**
 ```bash
 curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-
 chmod +x kubectl
-
 sudo mv kubectl /usr/local/bin/
 ```
 
-Verify:
+**Windows (PowerShell):**
+```powershell
+curl -LO "https://dl.k8s.io/release/v1.28.0/bin/windows/amd64/kubectl.exe"
+# Move to PATH location
+```
 
+**macOS:**
+```bash
+brew install kubectl
+```
+
+Verify:
 ```bash
 kubectl version --client
 ```
 
 ---
 
-# 🚀 Step 2 - Install Helm
+## 🚀 Step 2 - Install Helm
 
-Ubuntu:
-
+**Ubuntu/Linux:**
 ```bash
 curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 ```
 
-Verify:
+**Windows:**
+```powershell
+choco install kubernetes-helm
+# or
+scoop install helm
+```
 
+**macOS:**
+```bash
+brew install helm
+```
+
+Verify:
 ```bash
 helm version
 ```
 
 ---
 
-# 🚀 Step 3 - Start Minikube
+## 🚀 Step 3 - Start Minikube
 
 ```bash
-minikube start
+minikube start --memory=4096 --cpus=2 --driver=docker
 ```
 
 Verify:
-
 ```bash
 kubectl get nodes
 ```
 
 ---
 
-# 🚀 Step 4 - Create Namespace
+## 🚀 Step 4 - Create Namespaces
 
 ```bash
 kubectl create namespace prod
@@ -195,58 +268,49 @@ kubectl create namespace monitoring
 
 ---
 
-# 🚀 Step 5 - Install Prometheus & Grafana
+## 🚀 Step 5 - Install Prometheus & Grafana
 
 Add Helm Repository:
-
 ```bash
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-
 helm repo update
 ```
 
 Install kube-prometheus-stack:
-
 ```bash
-helm install monitoring prometheus-community/kube-prometheus-stack
+helm install monitoring prometheus-community/kube-prometheus-stack \
+    --namespace monitoring \
+    --create-namespace \
+    --wait \
+    --timeout 10m
 ```
 
 Verify:
-
 ```bash
-kubectl get pods
+kubectl get pods -n monitoring
 ```
 
-Wait until all pods become:
+Wait until all pods become `Running` (may take 3-5 minutes).
 
-```text
-Running
+---
+
+## 🚀 Step 6 - Access Grafana
+
+```bash
+kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80
+```
+
+Open: **http://localhost:3000**
+
+Grafana's initial admin password is stored in the `monitoring-grafana` Kubernetes Secret. To retrieve it manually:
+```
+Username: admin
+kubectl get secret monitoring-grafana -n monitoring -o jsonpath="{.data.admin-password}" | base64 --decode
 ```
 
 ---
 
-# 🚀 Step 6 - Access Grafana
-
-```bash
-kubectl port-forward svc/monitoring-grafana 3000:80
-```
-
-Open:
-
-```text
-http://localhost:3000
-```
-
-Default credentials:
-
-```text
-admin
-Rohith
-```
-
----
-
-# 🚀 Step 7 - Configure Groq
+## 🚀 Step 7 - Configure Groq
 
 Create a key at https://console.groq.com/keys and add it to `.env`:
 
@@ -256,17 +320,17 @@ GROQ_API_KEY="gsk_your_key_here"
 
 ---
 
-# 🚀 Step 8 - Create Python Virtual Environment
+## 🚀 Step 8 - Create Python Virtual Environment
 
 ```bash
 python3 -m venv .venv
-
-source .venv/bin/activate
+source .venv/bin/activate  # Linux/macOS
+# .venv\Scripts\Activate.ps1  # Windows PowerShell
 ```
 
 ---
 
-# 🚀 Step 9 - Install Dependencies
+## 🚀 Step 9 - Install Dependencies
 
 ```bash
 pip install -r requirements.txt
@@ -274,21 +338,20 @@ pip install -r requirements.txt
 
 ---
 
-# 🚀 Step 10 - Deploy CPU Demo Application
+## 🚀 Step 10 - Deploy CPU Demo Application
 
 ```bash
 kubectl apply -f k8s/cpu-demo-app.yaml
 ```
 
 Verify:
-
 ```bash
 kubectl get pods -n prod
 ```
 
 ---
 
-# 🚀 Step 11 - Deploy Service
+## 🚀 Step 11 - Deploy Service
 
 ```bash
 kubectl apply -f k8s/service.yaml
@@ -296,7 +359,7 @@ kubectl apply -f k8s/service.yaml
 
 ---
 
-# 🚀 Step 12 - Deploy ServiceMonitor
+## 🚀 Step 12 - Deploy ServiceMonitor
 
 ```bash
 kubectl apply -f k8s/servicemonitor.yaml
@@ -304,71 +367,186 @@ kubectl apply -f k8s/servicemonitor.yaml
 
 ---
 
-# 🚀 Step 13 - Verify Metrics in Prometheus
+## 🚀 Step 13 - Verify Metrics in Prometheus
 
-Port Forward:
-
+Port Forward Prometheus:
 ```bash
-kubectl port-forward svc/monitoring-kube-prometheus-prometheus 9090:9090
+kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090:9090
 ```
 
-Open:
+Open: **http://localhost:9090**
 
-```text
-http://localhost:9090
-```
-
-Query:
-
+Test queries:
 ```promql
+# CPU Usage
 container_cpu_usage_seconds_total
+
+# Memory Usage
+container_memory_working_set_bytes
+
+# Network
+container_network_receive_bytes_total
+container_network_transmit_bytes_total
+
+# Disk I/O
+container_fs_reads_bytes_total
+container_fs_writes_bytes_total
 ```
 
 ---
 
+## 🚀 Step 14 - Import Grafana Dashboard
+
+1. Open Grafana (http://localhost:3000)
+2. Go to **Dashboards → Import**
+3. Upload `grafana-dashboard.json` from this project
+4. Select the Prometheus datasource created by kube-prometheus-stack
+5. Click **Import**
+
+The automated startup scripts import this dashboard after Grafana is ready.
+
+---
+
+## 🚀 Step 15 - Start AI Healing Agent
+
+```bash
+# Activate venv if not already
+source .venv/bin/activate  # Linux/macOS
+# .venv\Scripts\Activate.ps1  # Windows
+
+# Run the agent
+python agent.py
+```
+
+The agent will:
+- Collect all metrics every 30 seconds (configurable in `config.py`)
+- Consult the LLM for decisions
+- Execute remediation actions automatically
+- Log all decisions and actions
+
+Press `Ctrl+C` to stop.
+
+---
 
 # 📊 Grafana Dashboard Queries
 
-## CPU Usage
+The `grafana-dashboard.json` includes these panels. You can also use these queries manually:
 
+## CPU Utilization (%)
 ```promql
-100 *
-avg(
-rate(
-container_cpu_usage_seconds_total{
-namespace="prod",
-pod=~"cpu-demo-app-.*"
-}[1m]
-))
-/
-avg(
-kube_pod_container_resource_limits{
-namespace="prod",
-pod=~"cpu-demo-app-.*",
-resource="cpu"
-}
-)
+100 * avg(rate(container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m])) / avg(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="cpu"})
+```
+
+## Memory Utilization (%)
+```promql
+100 * avg(container_memory_working_set_bytes{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}) / avg(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory"})
+```
+
+## Network RX (bytes/sec)
+```promql
+sum(rate(container_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+```
+
+## Network TX (bytes/sec)
+```promql
+sum(rate(container_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+```
+
+## Disk Read (bytes/sec)
+```promql
+sum(rate(container_fs_reads_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+```
+
+## Disk Write (bytes/sec)
+```promql
+sum(rate(container_fs_writes_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+```
+
+## Pod Count
+```promql
+count(kube_pod_status_phase{namespace="prod",phase="Running",pod=~"cpu-demo-app-.*"})
+```
+
+## Pod Restart Count
+```promql
+sum(kube_pod_container_status_restarts_total{namespace="prod",pod=~"cpu-demo-app-.*"})
+```
+
+## GPU Utilization (if DCGM available)
+```promql
+avg(DCGM_FI_DEV_GPU_UTIL{namespace="prod",pod=~"cpu-demo-app-.*"})
+```
+
+## Desired Replicas
+```promql
+kube_deployment_spec_replicas{namespace="prod",deployment="cpu-demo-app"}
+```
+
+## Resource Limits per Pod
+```promql
+kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="cpu"}
+kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory"}
 ```
 
 ---
 
-## Pod Count
+# 🤖 AI Decision Logic Details
 
-```promql
-count(
-kube_pod_status_phase{
-namespace="prod",
-phase="Running",
-pod=~"cpu-demo-app-.*"
-}
-)
+The agent evaluates metrics in **priority order**:
+
+| Priority | Condition | Action | Reason |
+|----------|-----------|--------|--------|
+| 1 | Pod Restarts > 5 | RESTART_DEPLOYMENT | High restart count = instability |
+| 2 | CPU > 90% OR Memory > 90% | SCALE_DEPLOYMENT | Resource saturation |
+| 3 | CPU > 80% OR Memory > 80% | SCALE_DEPLOYMENT | High resource pressure |
+| 4 | CPU 60-80% OR Memory 60-80% | INCREASE_CPU_LIMIT | Moderate pressure |
+| 5 | GPU > 80% (if available) | SCALE_DEPLOYMENT | GPU saturation |
+| 6 | High Net/Disk I/O + Low CPU | RESTART_DEPLOYMENT | Stuck process / I/O bottleneck |
+| 7 | All healthy | DO_NOTHING | Normal operation |
+
+The agent skips AI decisions when CPU, memory, or restart metrics are unavailable, and rejects malformed or unsupported action responses instead of executing a fallback action.
+
+---
+
+# ⚙️ Configuration
+
+Edit `config.py` to customize:
+
+```python
+PROMETHEUS_URL = "http://localhost:9090"
+NAMESPACE = "prod"
+DEPLOYMENT_NAME = "cpu-demo-app"
+CHECK_INTERVAL = 30  # seconds between checks
+
+# Groq API (OpenAI-compatible)
+BASE_URL = "https://api.groq.com/openai/v1"
+API_KEY = os.getenv("GROQ_API_KEY", "")
+MODEL = "openai/gpt-oss-120b"  # or "llama-3.3-70b-versatile"
 ```
+
+---
+
+# 🧪 Testing the Agent
+
+To test different scenarios:
+
+1. **High CPU**: The demo app runs `yes > /dev/null` which maxes CPU
+2. **High Memory**: Modify `cpu-demo-app.yaml` to allocate memory and leak it
+3. **Pod Restarts**: Delete a pod manually: `kubectl delete pod -n prod -l app=cpu-demo-app`
+4. **Network/Disk**: Add load generators to the demo app
+
+Watch the agent logs and Grafana dashboard to see decisions in real-time.
 
 ---
 
 # 💡 Key Learning
 
-This project uses Groq through its OpenAI-compatible API while keeping the controller business logic independent of the model provider.
+This project demonstrates:
+- **Multi-metric observability** for intelligent autoscaling
+- **LLM-as-SRE** pattern for complex decision-making
+- **Priority-based rules** that mimic human operator reasoning
+- **GitOps-friendly** declarative K8s resources
+- **Groq's OpenAI-compatible API** for fast, cheap LLM inference
 
 ---
 
@@ -386,7 +564,7 @@ If you found this project useful:
 
 # 👨‍💻 Author
 
-Senior DevOps Engineer | Kubernetes | AWS | AI for DevOps | Platform Engineering
+Final Year Student | Kubernetes | AWS | AI for DevOps | Platform Engineering
 
 ---
 

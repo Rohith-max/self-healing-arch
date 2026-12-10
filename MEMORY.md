@@ -1,0 +1,9 @@
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) - Project implementation plan with phases
+- [prometheus_client.py](prometheus_client.py) - Extended with 8 new metric collection functions (memory, network, disk, GPU, restarts, pod count, and combined get_all_metrics)
+- [agent.py](agent.py) - Updated controller loop for multi-metric decision making with RESTART_DEPLOYMENT action support
+- [k8s_controller.py](k8s_controller.py) - Added restart_deployment() function for rolling restarts via annotation patch
+- [prompts/cpu_healing_prompt.txt](prompts/cpu_healing_prompt.txt) - Updated with priority-based decision rules (7 priority levels for AI agent)
+- [README.md](README.md) - Complete rewrite with step-by-step setup, quick-start scripts, Grafana queries, and AI decision logic
+- [startup.ps1](startup.ps1) - Windows PowerShell startup automation script with --skip-* and --memory/--cpus options
+- [startup.sh](startup.sh) - Linux/Mac Bash startup automation with --skip-* and --memory/--cpus flags
+- [grafana-dashboard.json](grafana-dashboard.json) - 9-panel pre-built Grafana dashboard for multi-metric monitoring
