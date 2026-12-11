@@ -188,24 +188,63 @@ Assert-LastExitCode "Creating namespace monitoring"
 Write-Success "Namespaces created/verified"
 
 # Step 3: Install Prometheus & Grafana via Helm
+$monitoringNamespace = "monitoring"
+$releaseJson = helm list --all-namespaces --filter "^monitoring$" --output json
+Assert-LastExitCode "Checking for an existing monitoring Helm release"
+$existingReleases = @((ConvertFrom-Json -InputObject ($releaseJson -join "`n")))
+if ($existingReleases.Count -gt 1) {
+    throw "Multiple Helm releases named 'monitoring' were found. Resolve the duplicate releases before continuing."
+}
+if ($existingReleases.Count -eq 1) {
+    if ($existingReleases[0].status -ne "deployed") {
+        throw "The existing 'monitoring' Helm release is not deployed (status: $($existingReleases[0].status)). Resolve it before continuing."
+    }
+    $monitoringNamespace = $existingReleases[0].namespace
+    Write-Status "Reusing deployed monitoring release in namespace '$monitoringNamespace'"
+    if (-not $SkipHelmInstall) {
+        $effectiveValuesJson = helm get values monitoring --namespace $monitoringNamespace --all --output json
+        Assert-LastExitCode "Checking Grafana dashboard sidecar settings"
+        $effectiveValues = ConvertFrom-Json -InputObject ($effectiveValuesJson -join "`n")
+        if (-not $effectiveValues.grafana.sidecar.dashboards.skipReload) {
+            $chartVersion = $existingReleases[0].chart -replace '^kube-prometheus-stack-', ''
+            if ($chartVersion -eq $existingReleases[0].chart) {
+                throw "Unable to determine the chart version for the existing 'monitoring' release."
+            }
+
+            Write-Step "Disabling Grafana sidecar's password-protected dashboard reload..."
+            helm upgrade monitoring prometheus-community/kube-prometheus-stack `
+                --namespace $monitoringNamespace `
+                --version $chartVersion `
+                --reuse-values `
+                --set grafana.sidecar.dashboards.skipReload=true `
+                --wait `
+                --timeout 10m
+            Assert-LastExitCode "Updating Grafana dashboard sidecar settings"
+        }
+    }
+}
+
 if (-not $SkipHelmInstall) {
-    Write-Status "Step 3: Installing Prometheus & Grafana (kube-prometheus-stack)"
+    if ($existingReleases.Count -eq 0) {
+        Write-Status "Step 3: Installing Prometheus & Grafana (kube-prometheus-stack)"
 
-    Write-Step "Adding Helm repository..."
-    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
-    Assert-LastExitCode "Adding Prometheus Helm repository"
-    helm repo update
-    Assert-LastExitCode "Updating Helm repositories"
+        Write-Step "Adding Helm repository..."
+        helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+        Assert-LastExitCode "Adding Prometheus Helm repository"
+        helm repo update
+        Assert-LastExitCode "Updating Helm repositories"
 
-    Write-Step "Installing kube-prometheus-stack (this may take a few minutes)..."
-    helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
-        --namespace monitoring `
-        --create-namespace `
-        --wait `
-        --timeout 10m
-    Assert-LastExitCode "Installing kube-prometheus-stack"
+        Write-Step "Installing kube-prometheus-stack (this may take a few minutes)..."
+        helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
+            --namespace $monitoringNamespace `
+            --create-namespace `
+            --set grafana.sidecar.dashboards.skipReload=true `
+            --wait `
+            --timeout 10m
+        Assert-LastExitCode "Installing kube-prometheus-stack"
 
-    Write-Success "Prometheus & Grafana installed"
+        Write-Success "Prometheus & Grafana installed"
+    }
 } else {
     Write-Host "[SKIP] Skipping Helm install (--SkipHelmInstall)" -ForegroundColor Gray
 }
@@ -214,13 +253,13 @@ if (-not $SkipHelmInstall) {
 Write-Status "Waiting for Monitoring Stack to be Ready"
 # kube-prometheus-stack creates pods with various labels; wait for key components
 Write-Step "Waiting for Prometheus pods..."
-Wait-PodsReady -Namespace "monitoring" -LabelSelector "app.kubernetes.io/name=prometheus" -TimeoutSeconds 600
+Wait-PodsReady -Namespace $monitoringNamespace -LabelSelector "app.kubernetes.io/name=prometheus" -TimeoutSeconds 600
 
 Write-Step "Waiting for Grafana pods..."
-Wait-PodsReady -Namespace "monitoring" -LabelSelector "app.kubernetes.io/name=grafana" -TimeoutSeconds 600
+Wait-PodsReady -Namespace $monitoringNamespace -LabelSelector "app.kubernetes.io/name=grafana" -TimeoutSeconds 600
 
 Write-Step "Waiting for Alertmanager pods..."
-Wait-PodsReady -Namespace "monitoring" -LabelSelector "app.kubernetes.io/name=alertmanager" -TimeoutSeconds 600
+Wait-PodsReady -Namespace $monitoringNamespace -LabelSelector "app.kubernetes.io/name=alertmanager" -TimeoutSeconds 600
 
 Write-Success "Monitoring stack core components are ready"
 
@@ -257,56 +296,50 @@ $promPortForward = $null
 $grafanaPortForward = $null
 $keepPortForwards = $false
 try {
-    # Keep forwards open when requested; otherwise use them only for verification/import.
-    $promPortForward = Start-Process -FilePath "kubectl" -ArgumentList "port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090:9090" -PassThru -WindowStyle Hidden
-    $grafanaPortForward = Start-Process -FilePath "kubectl" -ArgumentList "port-forward -n monitoring svc/monitoring-grafana 3000:80" -PassThru -WindowStyle Hidden
+    $promPortForward = Start-Process -FilePath "kubectl" -ArgumentList "port-forward -n $monitoringNamespace svc/monitoring-kube-prometheus-prometheus 9090:9090" -PassThru -WindowStyle Hidden
+    if (-not $NoPortForward) {
+        $grafanaPortForward = Start-Process -FilePath "kubectl" -ArgumentList "port-forward -n $monitoringNamespace svc/monitoring-grafana 3000:80" -PassThru -WindowStyle Hidden
+    }
 
     Write-Status "Verifying Prometheus metrics"
-    $cpuQuery = [Uri]::EscapeDataString('container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*"}')
-    $metricsReady = $false
-    for ($attempt = 0; $attempt -lt 60; $attempt++) {
-        try {
-            $response = Invoke-RestMethod -Uri "http://localhost:9090/api/v1/query?query=$cpuQuery" -TimeoutSec 5
-            if ($response.status -eq "success" -and $response.data.result.Count -gt 0) {
-                $metricsReady = $true
-                break
+    $requiredMetrics = [ordered]@{
+        CPU = 'sum(rate(container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+        Memory = '100 * sum(container_memory_working_set_bytes{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}) / sum(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory",container!=""})'
+        NetworkRX = 'sum(rate(node_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))'
+        NetworkTX = 'sum(rate(node_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))'
+        DiskRead = 'sum(rate(container_fs_reads_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+        DiskWrite = 'sum(rate(container_fs_writes_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+        Restarts = 'sum(kube_pod_container_status_restarts_total{namespace="prod",pod=~"cpu-demo-app-.*"})'
+        PodCount = 'count(kube_pod_status_phase{namespace="prod",phase="Running",pod=~"cpu-demo-app-.*"})'
+    }
+    foreach ($metricName in $requiredMetrics.Keys) {
+        $metricReady = $false
+        $encodedQuery = [Uri]::EscapeDataString($requiredMetrics[$metricName])
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            try {
+                $response = Invoke-RestMethod -Uri "http://localhost:9090/api/v1/query?query=$encodedQuery" -TimeoutSec 5
+                if ($response.status -eq "success" -and $response.data.result.Count -gt 0) {
+                    $metricReady = $true
+                    break
+                }
+            } catch {
             }
-        } catch {
-        }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $metricsReady) {
-        throw "Prometheus did not return CPU metrics for the demo application."
-    }
-    Write-Success "CPU metrics found in Prometheus"
-
-    Write-Status "Importing Grafana Dashboard"
-    $grafanaReady = $false
-    for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        try {
-            Invoke-RestMethod -Uri "http://localhost:3000/api/health" -TimeoutSec 5 | Out-Null
-            $grafanaReady = $true
-            break
-        } catch {
             Start-Sleep -Seconds 2
         }
-    }
-    if (-not $grafanaReady) {
-        throw "Grafana did not become available through its port-forward."
+        if (-not $metricReady) {
+            throw "Prometheus did not return the required '$metricName' metric for the demo application."
+        }
+        Write-Success "$metricName metric found"
     }
 
-    $encodedPassword = kubectl get secret monitoring-grafana -n monitoring -o "jsonpath={.data.admin-password}"
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($encodedPassword)) {
-        throw "Unable to read the Grafana admin password from Kubernetes."
-    }
-    $grafanaPassword = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedPassword))
-    $authBytes = [Text.Encoding]::ASCII.GetBytes("admin:$grafanaPassword")
-    $headers = @{ Authorization = "Basic $([Convert]::ToBase64String($authBytes))" }
-    $dashboard = Get-Content "grafana-dashboard.json" -Raw | ConvertFrom-Json
-    $body = ConvertTo-Json -InputObject @{ dashboard = $dashboard; overwrite = $true } -Depth 100
-    Invoke-RestMethod -Method Post -Uri "http://localhost:3000/api/dashboards/db" `
-        -Headers $headers -ContentType "application/json" -Body $body | Out-Null
-    Write-Success "Grafana dashboard imported"
+    Write-Status "Provisioning Grafana Dashboard"
+    kubectl create configmap ai-cpu-healing-dashboard `
+        --from-file=grafana-dashboard.json=grafana-dashboard.json `
+        --namespace $monitoringNamespace --dry-run=client -o yaml |
+        kubectl label --local -f - grafana_dashboard=1 --overwrite -o yaml |
+        kubectl apply -f -
+    Assert-LastExitCode "Provisioning Grafana dashboard ConfigMap"
+    Write-Success "Dashboard ConfigMap applied; Grafana will load it automatically"
     $keepPortForwards = -not $NoPortForward
 } finally {
     if (-not $keepPortForwards -and $promPortForward -and -not $promPortForward.HasExited) { Stop-Process -Id $promPortForward.Id -Force }
@@ -366,10 +399,10 @@ if (-not $NoPortForward) {
 }
 Write-Host ""
 Write-Host "Grafana Dashboard Queries:" -ForegroundColor Cyan
-Write-Host "  CPU Usage: 100 * avg(rate(container_cpu_usage_seconds_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}[1m])) / avg(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"cpu\"})" -ForegroundColor Gray
-Write-Host "  Memory:    100 * avg(container_memory_working_set_bytes{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}) / avg(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"memory\"})" -ForegroundColor Gray
-Write-Host "  Network RX: sum(rate(container_network_receive_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}[1m]))" -ForegroundColor Gray
-Write-Host "  Network TX: sum(rate(container_network_transmit_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}[1m]))" -ForegroundColor Gray
+Write-Host "  CPU Usage: 100 * sum(rate(container_cpu_usage_seconds_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}[1m])) / sum(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"cpu\",container!=\"\"})" -ForegroundColor Gray
+Write-Host "  Memory:    100 * sum(container_memory_working_set_bytes{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}) / sum(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"memory\",container!=\"\"})" -ForegroundColor Gray
+Write-Host "  Network RX: sum(rate(node_network_receive_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",device!=\"lo\"}[1m]))" -ForegroundColor Gray
+Write-Host "  Network TX: sum(rate(node_network_transmit_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",device!=\"lo\"}[1m]))" -ForegroundColor Gray
 Write-Host "  Disk Read:  sum(rate(container_fs_reads_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}[1m]))" -ForegroundColor Gray
 Write-Host "  Disk Write: sum(rate(container_fs_writes_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\"}[1m]))" -ForegroundColor Gray
 Write-Host "  Pod Count:  count(kube_pod_status_phase{namespace=\"prod\",phase=\"Running\",pod=~\"cpu-demo-app-.*\"})" -ForegroundColor Gray

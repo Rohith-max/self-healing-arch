@@ -155,6 +155,24 @@ sys.exit(0 if ready else 1)
     done
 }
 
+wait_for_prometheus_metric() {
+    local metric_name=$1
+    local query=$2
+
+    for _ in $(seq 1 60); do
+        if response=$(curl -fsS --get --data-urlencode "query=$query" http://localhost:9090/api/v1/query 2>/dev/null); then
+            if printf '%s' "$response" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status") == "success" and d.get("data",{}).get("result") else 1)'; then
+                write_success "$metric_name metric found"
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+
+    write_error "Prometheus did not return the required '$metric_name' metric for the demo application."
+    return 1
+}
+
 # Cleanup function for port forwards
 cleanup() {
     if [[ -n "${PROM_PF_PID:-}" ]]; then
@@ -215,8 +233,52 @@ kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f 
 
 write_success "Namespaces created/verified"
 
-# Step 3: Install Prometheus & Grafana via Helm
-if [[ "$SKIP_HELM" != true ]]; then
+# Step 3: Install or reuse Prometheus & Grafana via Helm
+MONITORING_NAMESPACE=monitoring
+release_details=$(helm list --all-namespaces --filter '^monitoring$' --output json |
+    python3 -c '
+import json, sys
+releases = json.load(sys.stdin)
+if len(releases) > 1:
+    raise SystemExit("Multiple Helm releases named monitoring were found.")
+if releases:
+    print("{}\t{}\t{}".format(
+        releases[0]["namespace"], releases[0]["status"], releases[0]["chart"]
+    ))
+')
+if [[ -n "$release_details" ]]; then
+    IFS=$'\t' read -r MONITORING_NAMESPACE RELEASE_STATUS RELEASE_CHART <<< "$release_details"
+    if [[ "$RELEASE_STATUS" != "deployed" ]]; then
+        write_error "The existing monitoring Helm release is not deployed (status: $RELEASE_STATUS). Resolve it before continuing."
+        exit 1
+    fi
+    write_status "Reusing deployed monitoring release in namespace '$MONITORING_NAMESPACE'"
+    if [[ "$SKIP_HELM" != true ]]; then
+        skip_reload=$(helm get values monitoring --namespace "$MONITORING_NAMESPACE" --all --output json |
+            python3 -c '
+import json, sys
+values = json.load(sys.stdin)
+skip_reload = values.get("grafana", {}).get("sidecar", {}).get("dashboards", {}).get("skipReload", False)
+print("true" if skip_reload else "false")
+')
+        if [[ "$skip_reload" != true ]]; then
+            chart_version="${RELEASE_CHART#kube-prometheus-stack-}"
+            if [[ "$chart_version" == "$RELEASE_CHART" ]]; then
+                write_error "Unable to determine the chart version for the existing monitoring release."
+                exit 1
+            fi
+
+            write_step "Disabling Grafana sidecar's password-protected dashboard reload..."
+            helm upgrade monitoring prometheus-community/kube-prometheus-stack \
+                --namespace "$MONITORING_NAMESPACE" \
+                --version "$chart_version" \
+                --reuse-values \
+                --set grafana.sidecar.dashboards.skipReload=true \
+                --wait \
+                --timeout 10m
+        fi
+    fi
+elif [[ "$SKIP_HELM" != true ]]; then
     write_status "Step 3: Installing Prometheus & Grafana (kube-prometheus-stack)"
 
     write_step "Adding Helm repository..."
@@ -225,8 +287,9 @@ if [[ "$SKIP_HELM" != true ]]; then
 
     write_step "Installing kube-prometheus-stack (this may take a few minutes)..."
     helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
-        --namespace monitoring \
+        --namespace "$MONITORING_NAMESPACE" \
         --create-namespace \
+        --set grafana.sidecar.dashboards.skipReload=true \
         --wait \
         --timeout 10m
 
@@ -239,13 +302,13 @@ fi
 write_status "Waiting for Monitoring Stack to be Ready"
 # kube-prometheus-stack creates pods with various labels; wait for key components
 write_step "Waiting for Prometheus pods..."
-wait_pods_ready "monitoring" "app.kubernetes.io/name=prometheus" 600
+wait_pods_ready "$MONITORING_NAMESPACE" "app.kubernetes.io/name=prometheus" 600
 
 write_step "Waiting for Grafana pods..."
-wait_pods_ready "monitoring" "app.kubernetes.io/name=grafana" 600
+wait_pods_ready "$MONITORING_NAMESPACE" "app.kubernetes.io/name=grafana" 600
 
 write_step "Waiting for Alertmanager pods..."
-wait_pods_ready "monitoring" "app.kubernetes.io/name=alertmanager" 600
+wait_pods_ready "$MONITORING_NAMESPACE" "app.kubernetes.io/name=alertmanager" 600
 
 write_success "Monitoring stack core components are ready"
 
@@ -272,56 +335,41 @@ write_status "Waiting for CPU Demo App to be Ready"
 wait_pods_ready "prod" "app=cpu-demo-app" 180
 
 write_step "Starting Prometheus port-forward..."
-kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090:9090 > /dev/null 2>&1 &
+PROM_PF_PID=""
+GRAFANA_PF_PID=""
+kubectl port-forward -n "$MONITORING_NAMESPACE" svc/monitoring-kube-prometheus-prometheus 9090:9090 > /dev/null 2>&1 &
 PROM_PF_PID=$!
-write_step "Starting Grafana port-forward..."
-kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80 > /dev/null 2>&1 &
-GRAFANA_PF_PID=$!
+if [[ "$NO_PORT_FORWARD" != true ]]; then
+    write_step "Starting Grafana port-forward..."
+    kubectl port-forward -n "$MONITORING_NAMESPACE" svc/monitoring-grafana 3000:80 > /dev/null 2>&1 &
+    GRAFANA_PF_PID=$!
+fi
 
 write_status "Step 5: Verifying Prometheus Metrics"
-metrics_ready=false
-for _ in $(seq 1 60); do
-    if response=$(curl -fsS --get --data-urlencode 'query=container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*"}' http://localhost:9090/api/v1/query 2>/dev/null); then
-        if printf '%s' "$response" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status") == "success" and d.get("data",{}).get("result") else 1)'; then
-            metrics_ready=true
-            break
-        fi
-    fi
-    sleep 2
-done
-if [[ "$metrics_ready" != true ]]; then
-    write_error "Prometheus did not return CPU metrics for the demo application."
-    exit 1
-fi
-write_success "CPU metrics found in Prometheus"
+wait_for_prometheus_metric CPU 'sum(rate(container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+wait_for_prometheus_metric Memory '100 * sum(container_memory_working_set_bytes{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}) / sum(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory",container!=""})'
+wait_for_prometheus_metric NetworkRX 'sum(rate(node_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))'
+wait_for_prometheus_metric NetworkTX 'sum(rate(node_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))'
+wait_for_prometheus_metric DiskRead 'sum(rate(container_fs_reads_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+wait_for_prometheus_metric DiskWrite 'sum(rate(container_fs_writes_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))'
+wait_for_prometheus_metric Restarts 'sum(kube_pod_container_status_restarts_total{namespace="prod",pod=~"cpu-demo-app-.*"})'
+wait_for_prometheus_metric PodCount 'count(kube_pod_status_phase{namespace="prod",phase="Running",pod=~"cpu-demo-app-.*"})'
 
-write_status "Importing Grafana Dashboard"
-grafana_ready=false
-for _ in $(seq 1 30); do
-    if curl -fsS http://localhost:3000/api/health > /dev/null 2>&1; then
-        grafana_ready=true
-        break
-    fi
-    sleep 2
-done
-if [[ "$grafana_ready" != true ]]; then
-    write_error "Grafana did not become available through its port-forward."
-    exit 1
-fi
-
-encoded_password=$(kubectl get secret monitoring-grafana -n monitoring -o jsonpath='{.data.admin-password}')
-if [[ -z "$encoded_password" ]]; then
-    write_error "Unable to read the Grafana admin password from Kubernetes."
-    exit 1
-fi
-grafana_password=$(printf '%s' "$encoded_password" | python3 -c 'import base64,sys; print(base64.b64decode(sys.stdin.read()).decode())')
-python3 -c 'import json,sys; print(json.dumps({"dashboard":json.load(open(sys.argv[1])),"overwrite":True}))' grafana-dashboard.json |
-    curl -fsS --user "admin:$grafana_password" -H 'Content-Type: application/json' \
-        --data-binary @- http://localhost:3000/api/dashboards/db > /dev/null
-write_success "Grafana dashboard imported"
+write_status "Provisioning Grafana Dashboard"
+kubectl create configmap ai-cpu-healing-dashboard \
+    --from-file=grafana-dashboard.json=grafana-dashboard.json \
+    --namespace "$MONITORING_NAMESPACE" --dry-run=client -o yaml |
+    kubectl label --local -f - grafana_dashboard=1 --overwrite -o yaml |
+    kubectl apply -f -
+write_success "Dashboard ConfigMap applied; Grafana will load it automatically"
 
 if [[ "$NO_PORT_FORWARD" == true ]]; then
-    kill "$PROM_PF_PID" "$GRAFANA_PF_PID" 2>/dev/null || true
+    if [[ -n "$PROM_PF_PID" ]]; then
+        kill "$PROM_PF_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$GRAFANA_PF_PID" ]]; then
+        kill "$GRAFANA_PF_PID" 2>/dev/null || true
+    fi
     PROM_PF_PID=""
     GRAFANA_PF_PID=""
     echo -e "${GRAY}[INFO] Port forwards stopped after dashboard import${NC}"
@@ -373,10 +421,10 @@ if [[ "$NO_PORT_FORWARD" != true ]]; then
 fi
 echo ""
 echo -e "${CYAN}Grafana Dashboard Queries:${NC}"
-echo -e "  ${GRAY}CPU Usage:  100 * avg(rate(container_cpu_usage_seconds_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}[1m])) / avg(kube_pod_container_resource_limits{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",resource=\\\"cpu\\\"})${NC}"
-echo -e "  ${GRAY}Memory:     100 * avg(container_memory_working_set_bytes{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}) / avg(kube_pod_container_resource_limits{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",resource=\\\"memory\\\"})${NC}"
-echo -e "  ${GRAY}Network RX: sum(rate(container_network_receive_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}[1m]))${NC}"
-echo -e "  ${GRAY}Network TX: sum(rate(container_network_transmit_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}[1m]))${NC}"
+echo -e "  ${GRAY}CPU Usage: 100 * sum(rate(container_cpu_usage_seconds_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",container!=\\\"POD\\\"}[1m])) / sum(kube_pod_container_resource_limits{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",resource=\\\"cpu\\\",container!=\\\"\\\"})${NC}"
+echo -e "  ${GRAY}Memory:    100 * sum(container_memory_working_set_bytes{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",container!=\\\"POD\\\"}) / sum(kube_pod_container_resource_limits{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",resource=\\\"memory\\\",container!=\\\"\\\"})${NC}"
+echo -e "  ${GRAY}Network RX: sum(rate(node_network_receive_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",device!=\\\"lo\\\"}[1m]))${NC}"
+echo -e "  ${GRAY}Network TX: sum(rate(node_network_transmit_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\",device!=\\\"lo\\\"}[1m]))${NC}"
 echo -e "  ${GRAY}Disk Read:  sum(rate(container_fs_reads_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}[1m]))${NC}"
 echo -e "  ${GRAY}Disk Write: sum(rate(container_fs_writes_bytes_total{namespace=\\\"prod\\\",pod=~\\\"cpu-demo-app-.*\\\"}[1m]))${NC}"
 echo -e "  ${GRAY}Pod Count:  count(kube_pod_status_phase{namespace=\\\"prod\\\",phase=\\\"Running\\\",pod=~\\\"cpu-demo-app-.*\\\"})${NC}"

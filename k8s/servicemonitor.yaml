@@ -19,5 +19,6 @@ spec:
       - prod
 
   endpoints:
-  - port: http
+  - port: network-metrics
+    path: /metrics
     interval: 10s

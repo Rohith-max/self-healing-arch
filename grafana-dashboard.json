@@ -63,7 +63,7 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "100 * avg(rate(container_cpu_usage_seconds_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}[1m])) / avg(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"cpu\"})",
+          "expr": "100 * sum(rate(container_cpu_usage_seconds_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}[1m])) / sum(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"cpu\",container!=\"\"})",
           "legendFormat": "CPU Utilization %",
           "refId": "A"
         }
@@ -115,7 +115,7 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "100 * avg(container_memory_working_set_bytes{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}) / avg(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"memory\"})",
+          "expr": "100 * sum(container_memory_working_set_bytes{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}) / sum(kube_pod_container_resource_limits{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",resource=\"memory\",container!=\"\"})",
           "legendFormat": "Memory Utilization %",
           "refId": "A"
         }
@@ -185,12 +185,12 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "sum(rate(container_network_receive_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}[1m]))",
+          "expr": "sum(rate(node_network_receive_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",device!=\"lo\"}[1m]))",
           "legendFormat": "Network RX",
           "refId": "A"
         },
         {
-          "expr": "sum(rate(container_network_transmit_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",container!=\"POD\"}[1m]))",
+          "expr": "sum(rate(node_network_transmit_bytes_total{namespace=\"prod\",pod=~\"cpu-demo-app-.*\",device!=\"lo\"}[1m]))",
           "legendFormat": "Network TX",
           "refId": "B"
         }

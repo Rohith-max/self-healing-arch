@@ -91,10 +91,9 @@ def controller():
             print(
                 f"[AI] Memory Utilization     : {format_percent(metrics['memory_percent'])}"
             )
-            if metrics['gpu_percent'] is not None:
-                print(
-                    f"⚡ GPU Utilization        : {format_percent(metrics['gpu_percent'])}"
-                )
+            print(
+                f"⚡ GPU Utilization        : {format_percent(metrics['gpu_percent'])}"
+            )
             print(
                 f"📥 Network RX             : {format_bytes(metrics['network_rx_bytes_per_sec'])}"
             )

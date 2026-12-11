@@ -114,17 +114,19 @@ ai-cpu-healing-agent/
 ├── llm_client.py               # Groq/OpenAI API client
 ├── prometheus_client.py        # Multi-metric Prometheus queries
 ├── k8s_controller.py           # K8s actions (scale, limit, restart)
+├── dashboard_api.py            # Local API shared with the desktop dashboard
 ├── startup.ps1                 # Windows startup automation
 ├── startup.sh                  # Linux/Mac startup automation
 ├── grafana-dashboard.json      # Pre-built Grafana dashboard
 ├── requirements.txt            # Python dependencies
+├── desktop/                    # Electron + React monitoring and control center
 │
 ├── prompts/
 │   └── cpu_healing_prompt.txt  # AI decision prompt with rules
 │
 ├── k8s/
-│   ├── cpu-demo-app.yaml       # CPU demo deployment
-│   ├── service.yaml            # Service for metrics scraping
+│   ├── cpu-demo-app.yaml       # CPU demo with per-pod network exporter
+│   ├── service.yaml            # Metrics exporter Service
 │   └── servicemonitor.yaml     # Prometheus ServiceMonitor
 │
 ├── .env                        # Groq API key (create this)
@@ -173,7 +175,55 @@ chmod +x startup.sh
 | `--memory=N` / `-MinikubeMemory` | Minikube memory in MB (default: 4096) |
 | `--cpus=N` / `-MinikubeCpus` | Minikube CPUs (default: 2) |
 
-The scripts create the Python virtual environment and install dependencies when starting the agent. They verify the demo CPU metric and import `grafana-dashboard.json` automatically. Set `GROQ_API_KEY` in `.env` or the environment before starting the agent; this is not needed with `--no-agent` / `-NoAgent`. When port forwarding is enabled, Prometheus and Grafana remain available at ports 9090 and 3000 until the script or agent is stopped. With `--no-agent`, the Bash script stays active so those forwards remain available; press Ctrl+C to stop them.
+The scripts create the Python virtual environment and install dependencies when starting the agent. They verify CPU, memory, network, disk, restart, and pod-count metrics, then provision `grafana-dashboard.json` through Grafana's dashboard sidecar without Grafana API credentials. The sidecar's authenticated reload request is disabled; Grafana discovers the file through its normal provisioning poll. Before installing, the scripts check for a deployed Helm release named `monitoring` and reuse its namespace, avoiding ownership conflicts with an existing stack. They preserve the installed chart version when updating this sidecar setting. Set `GROQ_API_KEY` in `.env` or the environment before starting the agent; this is not needed with `--no-agent` / `-NoAgent`. When port forwarding is enabled, Prometheus and Grafana remain available at ports 9090 and 3000 until the script or agent is stopped. With `--no-agent`, the Bash script stays active so those forwards remain available; press Ctrl+C to stop them.
+
+---
+
+# 🖥 Desktop Dashboard and CLI
+
+The Electron dashboard is a first-class companion to the Python CLI; neither replaces the other. Both operate the same Prometheus metrics and Kubernetes healing controller. Use the CLI for terminal-first workflows and the desktop app for live charts, pod inspection, bounded manual controls, agent lifecycle/logs, and persistent visual/safety customization.
+
+The desktop includes an Overview, Metrics Explorer, Workload Management, AI Agent, and Settings views. Settings allow a custom Prometheus URL, namespace and deployment, refresh/agent intervals, LLM-compatible endpoint and model, warning thresholds, visible metrics, theme/density, maximum manual replicas, and maximum manual CPU limit. Manual restarts require confirmation; dashboard scaling and CPU updates enforce the configured bounds. API keys are handled separately from settings and encrypted with Electron's OS-backed secure storage when available.
+
+## Run the desktop app (development)
+
+Install Node.js 22.12+ and npm for the desktop workflow. Start the cluster and monitoring stack using the automated startup script, with CLI agent startup disabled:
+
+**Windows (PowerShell):**
+
+```powershell
+.\startup.ps1 -SkipMinikubeStart -NoAgent
+Push-Location desktop
+npm install
+npm run dev
+Pop-Location
+```
+
+**Linux/macOS:**
+
+```bash
+./startup.sh --skip-minikube --no-agent
+cd desktop
+npm install
+npm run dev
+```
+
+The desktop starts its local Python API automatically and selects the repository virtual environment when present. If dependencies are not installed yet, create/activate a Python 3.11+ environment and run `python -m pip install -r requirements.txt`. The desktop backend requires the same kubeconfig/cluster access and Prometheus port-forward as the CLI. Configure the Groq API key in desktop Settings to enable the AI agent; the CLI continues to use `.env` or `GROQ_API_KEY`.
+
+The local API binds only to loopback and uses a per-launch session token. Dashboard preferences are stored in the user's application settings directory; the API key is stored separately and is never written to that JSON file.
+
+## Build a desktop installer
+
+From `desktop/`, install Node.js 22.12+ dependencies and run the platform build:
+
+```bash
+npm install
+npm run package:win
+# or: npm run package:mac
+# or: npm run package:linux
+```
+
+Packaged apps include the Python backend source and require Python 3.11+ plus access to a configured Kubernetes cluster. On first launch, if the selected Python interpreter is missing backend packages, the app offers to install `requirements.txt` into a private environment under Local AppData on Windows (the app's user-data directory elsewhere). It removes incomplete environments from earlier setup attempts before retrying. Set `K8S_HEALING_PYTHON` to choose a specific interpreter; the startup error dialog includes the manual install command if setup is cancelled or fails. The existing CLI remains available with `python agent.py` regardless of whether Electron is installed.
 
 ---
 
@@ -285,6 +335,8 @@ helm install monitoring prometheus-community/kube-prometheus-stack \
     --timeout 10m
 ```
 
+Only run the install command if `helm list --all-namespaces --filter '^monitoring$'` shows no deployed release. If one already exists, use its namespace for the subsequent pod, Service, Secret, and port-forward commands instead of installing a second release.
+
 Verify:
 ```bash
 kubectl get pods -n monitoring
@@ -384,9 +436,9 @@ container_cpu_usage_seconds_total
 # Memory Usage
 container_memory_working_set_bytes
 
-# Network
-container_network_receive_bytes_total
-container_network_transmit_bytes_total
+# Per-pod Network (provided by the demo pod's node-exporter sidecar)
+node_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*"}
+node_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*"}
 
 # Disk I/O
 container_fs_reads_bytes_total
@@ -403,7 +455,7 @@ container_fs_writes_bytes_total
 4. Select the Prometheus datasource created by kube-prometheus-stack
 5. Click **Import**
 
-The automated startup scripts import this dashboard after Grafana is ready.
+The automated startup scripts provision this dashboard after Grafana is ready through a labeled ConfigMap, avoiding an authenticated Grafana API import.
 
 ---
 
@@ -434,22 +486,22 @@ The `grafana-dashboard.json` includes these panels. You can also use these queri
 
 ## CPU Utilization (%)
 ```promql
-100 * avg(rate(container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m])) / avg(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="cpu"})
+100 * sum(rate(container_cpu_usage_seconds_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m])) / sum(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="cpu",container!=""})
 ```
 
 ## Memory Utilization (%)
 ```promql
-100 * avg(container_memory_working_set_bytes{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}) / avg(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory"})
+100 * sum(container_memory_working_set_bytes{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}) / sum(kube_pod_container_resource_limits{namespace="prod",pod=~"cpu-demo-app-.*",resource="memory",container!=""})
 ```
 
 ## Network RX (bytes/sec)
 ```promql
-sum(rate(container_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+sum(rate(node_network_receive_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))
 ```
 
 ## Network TX (bytes/sec)
 ```promql
-sum(rate(container_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",container!="POD"}[1m]))
+sum(rate(node_network_transmit_bytes_total{namespace="prod",pod=~"cpu-demo-app-.*",device!="lo"}[1m]))
 ```
 
 ## Disk Read (bytes/sec)
@@ -476,6 +528,8 @@ sum(kube_pod_container_status_restarts_total{namespace="prod",pod=~"cpu-demo-app
 ```promql
 avg(DCGM_FI_DEV_GPU_UTIL{namespace="prod",pod=~"cpu-demo-app-.*"})
 ```
+
+GPU metrics are optional and will be unavailable on a standard Minikube cluster unless NVIDIA GPUs and DCGM Exporter are installed and configured.
 
 ## Desired Replicas
 ```promql
@@ -531,9 +585,9 @@ MODEL = "openai/gpt-oss-120b"  # or "llama-3.3-70b-versatile"
 To test different scenarios:
 
 1. **High CPU**: The demo app runs `yes > /dev/null` which maxes CPU
-2. **High Memory**: Modify `cpu-demo-app.yaml` to allocate memory and leak it
+2. **High Memory**: Run a memory load generator in the pod; the demo containers have explicit memory limits so utilization is reported
 3. **Pod Restarts**: Delete a pod manually: `kubectl delete pod -n prod -l app=cpu-demo-app`
-4. **Network/Disk**: Add load generators to the demo app
+4. **Network/Disk**: Generate traffic or disk I/O in the pod; the network exporter reports per-pod interface counters
 
 Watch the agent logs and Grafana dashboard to see decisions in real-time.
 
